@@ -6,9 +6,9 @@
 //! it goes to %TEMP% and is deleted as soon as the run ends.
 
 use std::io::{self, BufRead, BufReader};
-use std::process::{Command, Stdio};
-
-use crate::report::Line;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
 
 #[cfg(not(windows))]
 const SCRIPT: &str = include_str!("../machine-check.sh");
@@ -20,24 +20,79 @@ pub struct Options {
     pub redact: bool,
 }
 
-/// Runs the checks, calling `on_line` for every line as it arrives.
-/// Returns the script's exit code (0 clean, 1 warnings, 2 failures).
-pub fn run(opts: Options, mut on_line: impl FnMut(Line)) -> io::Result<i32> {
-    let mut child = command(opts)?
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+/// A running scan. Lines arrive on a background thread, so the UI never blocks.
+pub struct Scan {
+    child: Child,
+    lines: Receiver<String>,
+    exit: Option<i32>,
+}
 
-    let stdout = child.stdout.take().expect("stdout is piped");
-    for raw in BufReader::new(stdout).lines() {
-        if let Some(line) = Line::parse(&raw?) {
-            on_line(line);
+impl Scan {
+    pub fn start(opts: Options) -> io::Result<Scan> {
+        let mut child = command(opts)?
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Scan {
+            child,
+            lines: rx,
+            exit: None,
+        })
+    }
+
+    /// New lines since the last call, and the exit code once the script has finished.
+    pub fn poll(&mut self) -> (Vec<String>, Option<i32>) {
+        let mut out = Vec::new();
+        loop {
+            match self.lines.try_recv() {
+                Ok(line) => out.push(line),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    if self.exit.is_none() {
+                        let code = self
+                            .child
+                            .wait()
+                            .map(|s| s.code().unwrap_or(-1))
+                            .unwrap_or(-1);
+                        cleanup();
+                        self.exit = Some(code);
+                    }
+                    break;
+                }
+            }
+        }
+        (out, self.exit)
+    }
+
+    /// Blocks until the next line; `None` when the script has finished.
+    pub fn next_line(&mut self) -> Option<String> {
+        self.lines.recv().ok()
+    }
+
+    pub fn wait(mut self) -> i32 {
+        while self.next_line().is_some() {}
+        self.poll().1.unwrap_or(-1)
+    }
+}
+
+impl Drop for Scan {
+    fn drop(&mut self) {
+        if self.exit.is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            cleanup();
         }
     }
-    let status = child.wait()?;
-    cleanup();
-    Ok(status.code().unwrap_or(-1))
 }
 
 #[cfg(not(windows))]

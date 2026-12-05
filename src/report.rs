@@ -207,6 +207,16 @@ impl Report {
     }
 }
 
+/// The value to display for a key/value pair: serial numbers are hidden when
+/// `redact` is on.
+pub fn shown_value<'a>(key: &str, value: &'a str, redact: bool) -> &'a str {
+    if redact && key.to_lowercase().contains("serial") && !value.starts_with('(') {
+        "[redacted]"
+    } else {
+        value
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
