@@ -1,0 +1,185 @@
+# Builds MachineCheck for Linux, macOS and Windows.
+#
+# Every push and pull request: lint + tests on all three OSes, then a build per
+# target that also runs a real scan of the build machine (smoke test), and
+# uploads the executables as workflow artifacts.
+#
+# Pushing a tag like v0.2.0 additionally publishes a GitHub Release with:
+#   machinecheck-linux-x86_64        static (musl), runs on any distro
+#   machinecheck-macos-universal     Apple silicon + Intel in one file
+#   machinecheck-windows-x86_64.exe  static C runtime, no installs needed
+#   machinecheck-usb-<version>.zip   all of the above + scripts, for a USB stick
+#   SHA256SUMS
+
+name: build
+
+on:
+  push:
+    branches: [main, "feature/**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: lint + test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  build:
+    name: build ${{ matrix.name }}
+    needs: check
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            exe: machinecheck
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: machinecheck.exe
+          - name: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            exe: machinecheck
+          - name: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            exe: machinecheck
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install musl tools
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build
+        shell: bash
+        env:
+          # Windows: bake the C runtime in, so no Visual C++ redistributable is needed.
+          RUSTFLAGS: ${{ contains(matrix.target, 'windows') && '-C target-feature=+crt-static' || '' }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      # Run a real scan on the build machine. Exit codes 0-2 are normal
+      # (clean / warnings / failures found); anything else, or an empty
+      # report, means MachineCheck itself broke.
+      - name: Smoke test (scan this machine)
+        # Intel macOS binaries can't run on the Apple-silicon runner without Rosetta.
+        if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/${{ matrix.exe }}"
+          "$bin" --version
+          set +e
+          "$bin" --plain > report.txt
+          code=$?
+          set -e
+          cat report.txt
+          echo "exit code: $code"
+          [ "$code" -ge 0 ] && [ "$code" -le 2 ] || { echo "::error::unexpected exit code $code"; exit 1; }
+          for want in "== At a glance ==" "== Summary ==" "== CPU =="; do
+            grep -qF "$want" report.txt || { echo "::error::report is missing '$want'"; exit 1; }
+          done
+      - name: Smoke test as root (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set +e
+          sudo "target/${{ matrix.target }}/release/machinecheck" --plain --redact > root-report.txt
+          code=$?
+          set -e
+          cat root-report.txt
+          [ "$code" -le 2 ] && grep -q "run as admin" root-report.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: machinecheck-${{ matrix.name }}
+          path: target/${{ matrix.target }}/release/${{ matrix.exe }}
+          if-no-files-found: error
+
+  package:
+    name: package
+    needs: build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Assemble files
+        run: |
+          mkdir -p dist
+          lipo -create -output dist/machinecheck-macos-universal \
+            artifacts/machinecheck-macos-aarch64/machinecheck \
+            artifacts/machinecheck-macos-x86_64/machinecheck
+          lipo -info dist/machinecheck-macos-universal
+          cp artifacts/machinecheck-linux-x86_64/machinecheck dist/machinecheck-linux-x86_64
+          cp artifacts/machinecheck-windows-x86_64/machinecheck.exe dist/machinecheck-windows-x86_64.exe
+          chmod +x dist/machinecheck-linux-x86_64 dist/machinecheck-macos-universal
+
+          version="${GITHUB_REF_NAME#v}"
+          case "$GITHUB_REF" in refs/tags/*) ;; *) version="dev-${GITHUB_SHA::7}" ;; esac
+          usb="machinecheck-usb-$version"
+          mkdir "$usb"
+          cp dist/* machine-check.sh machine-check.ps1 run-windows.cmd README.md "$usb/"
+          zip -r "dist/$usb.zip" "$usb"
+          (cd dist && shasum -a 256 * > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: machinecheck-all
+          path: dist/*
+
+  release:
+    name: publish release
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: machinecheck-all
+          path: dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          body: |
+            MachineCheck: read-only hardware check, crafted by Autmug.
+
+            **Download for your system**
+            - Windows: `machinecheck-windows-x86_64.exe`
+            - macOS (Apple silicon and Intel): `machinecheck-macos-universal`
+            - Linux (any distro, x86_64): `machinecheck-linux-x86_64`
+            - USB stick: `machinecheck-usb-*.zip` has all three plus the scripts
+
+            The files are not code-signed. On macOS, after downloading run
+            `xattr -d com.apple.quarantine machinecheck-macos-universal && chmod +x machinecheck-macos-universal`.
+            On Windows, SmartScreen may ask you to confirm ("More info", then "Run anyway").
+            Check downloads against `SHA256SUMS`.
