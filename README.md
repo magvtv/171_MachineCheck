@@ -12,7 +12,7 @@ It never writes to disks, firmware or system settings.
 
 **Linux** (root gives RAM modules, disk SMART data and the serial number):
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/<you>/machine-check/main/machine-check.sh
+curl -fsSLO https://raw.githubusercontent.com/magvtv/machine-check/main/machine-check.sh
 less machine-check.sh          # read before running anything you downloaded with sudo
 sudo bash machine-check.sh
 ```
