@@ -13,9 +13,10 @@
 
 set -u
 
-VERSION="0.1.0"
+VERSION="0.2.0-dev"
 REDACT=0
 SAVE=0
+JSON=0
 USE_COLOR=1
 [ -t 1 ] || USE_COLOR=0
 
@@ -27,6 +28,8 @@ Usage: sudo $0 [options]
 
   --redact     replace serial numbers with [redacted] (use before sharing a report)
   --no-color   plain output (automatic when output is piped to a file)
+  --json       machine-readable output: one JSON event per line (used by the
+               MachineCheck terminal app)
   --save       also write the report to reports/ next to this script (e.g. on
                the USB stick you run it from), so nothing is left on the machine
   -h, --help   show this help
@@ -41,10 +44,16 @@ for arg in "$@"; do
     --redact) REDACT=1 ;;
     --no-color) USE_COLOR=0 ;;
     --save) SAVE=1 ;;
+    --json) JSON=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $arg" >&2; usage >&2; exit 64 ;;
   esac
 done
+
+if [ "$JSON" = 1 ]; then
+  [ "$SAVE" = 1 ] && { echo "--json and --save can't be combined" >&2; exit 64; }
+  USE_COLOR=0
+fi
 
 if [ "$SAVE" = 1 ]; then
   SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -65,13 +74,33 @@ fi
 
 # ---------------------------------------------------------------- output ---
 N_OK=0; N_WARN=0; N_FAIL=0; ISSUES=""
-ok()      { N_OK=$((N_OK+1)); printf '  %s[ OK ]%s %s\n' "$C_G" "$C_N" "$*"; }
-warn()    { N_WARN=$((N_WARN+1)); ISSUES="${ISSUES}  WARN  $*"$'\n'; printf '  %s[WARN]%s %s\n' "$C_Y" "$C_N" "$*"; }
-fail()    { N_FAIL=$((N_FAIL+1)); ISSUES="${ISSUES}  FAIL  $*"$'\n'; printf '  %s[FAIL]%s %s\n' "$C_R" "$C_N" "$*"; }
-info()    { printf '  %s[INFO]%s %s\n' "$C_B" "$C_N" "$*"; }
-skip()    { printf '  %s[SKIP]%s %s\n' "$C_D" "$C_N" "$*"; }
-kv()      { printf '  %-24s %s\n' "$1:" "${2:-(unknown)}"; }
-section() { printf '\n%s== %s ==%s\n' "$C_B" "$1" "$C_N"; }
+# In --json mode every helper prints one JSON object per line instead of text.
+# Lines printed any other way (module lists, df, lspci) pass through as plain text,
+# and the app shows them inside the current section.
+jstr() {
+  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/	/\\t/g' | tr -d '\000-\010\013-\037' \
+    | awk 'NR > 1 { printf "\\n" } { printf "%s", $0 }'
+}
+emit() { printf '{"type":"check","level":"%s","msg":"%s"}\n' "$1" "$(jstr "$2")"; }
+ok()      { N_OK=$((N_OK+1)); if [ "$JSON" = 1 ]; then emit ok "$*"; else printf '  %s[ OK ]%s %s\n' "$C_G" "$C_N" "$*"; fi; }
+warn()    { N_WARN=$((N_WARN+1)); ISSUES="${ISSUES}  WARN  $*"$'\n'; if [ "$JSON" = 1 ]; then emit warn "$*"; else printf '  %s[WARN]%s %s\n' "$C_Y" "$C_N" "$*"; fi; }
+fail()    { N_FAIL=$((N_FAIL+1)); ISSUES="${ISSUES}  FAIL  $*"$'\n'; if [ "$JSON" = 1 ]; then emit fail "$*"; else printf '  %s[FAIL]%s %s\n' "$C_R" "$C_N" "$*"; fi; }
+info()    { if [ "$JSON" = 1 ]; then emit info "$*"; else printf '  %s[INFO]%s %s\n' "$C_B" "$C_N" "$*"; fi; }
+skip()    { if [ "$JSON" = 1 ]; then emit skip "$*"; else printf '  %s[SKIP]%s %s\n' "$C_D" "$C_N" "$*"; fi; }
+kv() {
+  if [ "$JSON" = 1 ]; then
+    local k="$1" ind=0; while [ "${k# }" != "$k" ]; do k="${k# }"; ind=$((ind+1)); done
+    printf '{"type":"kv","key":"%s","value":"%s","indent":%d}\n' "$(jstr "$k")" "$(jstr "${2:-(unknown)}")" $((ind/2))
+  else printf '  %-24s %s\n' "$1:" "${2:-(unknown)}"; fi
+}
+section() {
+  if [ "$JSON" = 1 ]; then printf '{"type":"section","title":"%s"}\n' "$(jstr "$1")"
+  else printf '\n%s== %s ==%s\n' "$C_B" "$1" "$C_N"; fi
+}
+group() {   # a sub-heading inside a section, e.g. one disk or one battery
+  if [ "$JSON" = 1 ]; then printf '{"type":"group","title":"%s"}\n' "$(jstr "$1")"
+  else printf '\n  %s%s%s\n' "$C_B" "$1" "$C_N"; fi
+}
 
 # --------------------------------------------------------------- helpers ---
 have()  { command -v "$1" >/dev/null 2>&1; }
@@ -400,7 +429,7 @@ linux_storage() {
     tran=$(lsblk -dn -o TRAN "$dev" 2>/dev/null | trim)
     model=$(lsblk -dn -o MODEL "$dev" 2>/dev/null | trim)
     rota=$(lsblk -dn -o ROTA "$dev" 2>/dev/null | trim)
-    printf '\n  %s%s%s\n' "$C_B" "$dev" "$C_N"
+    group "$dev"
     kv "  Model" "$model"
     kv "  Size" "$size"
     kv "  Interface" "${tran:-?}"
@@ -514,7 +543,7 @@ linux_battery() {
     else full=""; design=""; fi
     cycles=$(cat "$b/cycle_count" 2>/dev/null)
     mfr=$(trim < "$b/manufacturer" 2>/dev/null); model=$(trim < "$b/model_name" 2>/dev/null)
-    printf '\n  %s%s%s\n' "$C_B" "${b##*/}" "$C_N"
+    group "${b##*/}"
     kv "  Maker / model" "$mfr $model"
     if [ -n "$full" ] && [ -n "$design" ] && [ "$design" -gt 0 ]; then
       local pct=$((full * 100 / design))
@@ -616,7 +645,7 @@ mac_storage() {
   local dev
   for dev in $disks; do
     local di; di=$(diskutil info "$dev" 2>/dev/null)
-    printf '\n  %s%s%s\n' "$C_B" "$dev" "$C_N"
+    group "$dev"
     kv "  Model" "$(sp_field "$di" "Device / Media Name")"
     kv "  Size" "$(sp_field "$di" "Disk Size" | sed 's/ (.*//')"
     kv "  Interface" "$(sp_field "$di" "Protocol")"
@@ -697,8 +726,14 @@ mac_os() {
 }
 
 # ======================================================================== main
-printf '%smachine-check %s%s  |  %s  |  %s\n' "$C_B" "$VERSION" "$C_N" "$(uname -s)" "$(date '+%Y-%m-%d %H:%M')"
-printf 'Read-only: this script does not modify anything.\n'
+if [ "$JSON" = 1 ]; then
+  printf '{"type":"start","tool":"machine-check","version":"%s","os":"%s","host":"%s","time":"%s","root":%s,"redacted":%s}\n' \
+    "$VERSION" "$(uname -s)" "$(jstr "$(hostname 2>/dev/null | cut -d. -f1)")" "$(date '+%Y-%m-%dT%H:%M:%S%z')" \
+    "$(is_root && echo true || echo false)" "$([ "$REDACT" = 1 ] && echo true || echo false)"
+else
+  printf '%smachine-check %s%s  |  %s  |  %s\n' "$C_B" "$VERSION" "$C_N" "$(uname -s)" "$(date '+%Y-%m-%d %H:%M')"
+  printf 'Read-only: this script does not modify anything.\n'
+fi
 
 case "$(uname -s)" in
   Linux)
@@ -710,10 +745,13 @@ case "$(uname -s)" in
     echo "Unsupported OS: $(uname -s). On Windows use machine-check.ps1." >&2; exit 64 ;;
 esac
 
-section "Summary"
-printf '  %s%d ok%s, %s%d warning(s)%s, %s%d failure(s)%s\n' "$C_G" "$N_OK" "$C_N" "$C_Y" "$N_WARN" "$C_N" "$C_R" "$N_FAIL" "$C_N"
-[ -n "$ISSUES" ] && printf '%s' "$ISSUES"
-cat <<'EOF'
+if [ "$JSON" = 1 ]; then
+  printf '{"type":"summary","ok":%d,"warn":%d,"fail":%d}\n' "$N_OK" "$N_WARN" "$N_FAIL"
+else
+  section "Summary"
+  printf '  %s%d ok%s, %s%d warning(s)%s, %s%d failure(s)%s\n' "$C_G" "$N_OK" "$C_N" "$C_Y" "$N_WARN" "$C_N" "$C_R" "$N_FAIL" "$C_N"
+  [ -n "$ISSUES" ] && printf '%s' "$ISSUES"
+  cat <<'EOF'
 
   This report shows what the hardware and firmware claim about themselves.
   To confirm a machine is genuine and as advertised:
@@ -724,6 +762,8 @@ cat <<'EOF'
     3. Inspect physically: screws, seals, labels and the serial sticker should
        match what the firmware reports.
 EOF
+
+fi
 
 [ "$SAVE" = 1 ] && printf '\n  Report saved to %s\n' "$REPORT_FILE"
 
