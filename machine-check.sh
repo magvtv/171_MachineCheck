@@ -15,6 +15,7 @@ set -u
 
 VERSION="0.1.0"
 REDACT=0
+SAVE=0
 USE_COLOR=1
 [ -t 1 ] || USE_COLOR=0
 
@@ -26,6 +27,8 @@ Usage: sudo $0 [options]
 
   --redact     replace serial numbers with [redacted] (use before sharing a report)
   --no-color   plain output (automatic when output is piped to a file)
+  --save       also write the report to reports/ next to this script (e.g. on
+               the USB stick you run it from), so nothing is left on the machine
   -h, --help   show this help
 
 Without root, RAM module details, disk SMART data and the system serial
@@ -37,10 +40,22 @@ for arg in "$@"; do
   case "$arg" in
     --redact) REDACT=1 ;;
     --no-color) USE_COLOR=0 ;;
+    --save) SAVE=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $arg" >&2; usage >&2; exit 64 ;;
   esac
 done
+
+if [ "$SAVE" = 1 ]; then
+  SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+  REPORT_DIR="$SCRIPT_DIR/reports"
+  REPORT_FILE="$REPORT_DIR/$(hostname 2>/dev/null | cut -d. -f1)-$(date '+%Y%m%d-%H%M%S').txt"
+  if ! mkdir -p "$REPORT_DIR" 2>/dev/null || ! : > "$REPORT_FILE" 2>/dev/null; then
+    echo "cannot write to $REPORT_DIR (is the drive read-only?)" >&2; exit 64
+  fi
+  USE_COLOR=0
+  exec > >(tee "$REPORT_FILE") 2>&1
+fi
 
 if [ "$USE_COLOR" = 1 ]; then
   C_R=$'\033[31m'; C_G=$'\033[32m'; C_Y=$'\033[33m'; C_B=$'\033[36m'; C_D=$'\033[2m'; C_N=$'\033[0m'
@@ -410,6 +425,61 @@ linux_storage() {
   info "To catch fake-capacity drives, a full write/verify test (e.g. f3) is needed. This script doesn't write, so it can't test that"
 }
 
+# Scans the kernel log for the drive problems SMART cannot see: the drive
+# freezing (command timeouts, link resets), plus read errors and filesystem
+# damage. On Hibachi this caught ~50 freezes on a drive whose SMART said PASSED.
+linux_disk_log() {
+  section "Disk error history (system logs)"
+  local log="" src=""
+  if have journalctl; then
+    log=$(journalctl _TRANSPORT=kernel --no-pager -q -o short-iso 2>/dev/null)
+    src="kernel log, all saved boots"
+  fi
+  if [ -z "$log" ]; then
+    log=$(dmesg 2>/dev/null); src="kernel messages, current boot only"
+  fi
+  if [ -z "$log" ]; then skip "kernel log not readable (re-run with sudo)"; return; fi
+
+  local stats
+  stats=$(printf '%s\n' "$log" | awk '
+    /kernel: Linux version/ { boots++; if (first == "") first = substr($1, 1, 10) }
+    /ata[0-9.]+: exception Emask|nvme[0-9]+: I\/O .*timeout|nvme[0-9]+: controller is down|nvme[0-9]+: resetting controller/ {
+      stall++; hit[boots] = 1; d = substr($1, 1, 10); if (fs == "") fs = d; ls = d }
+    /hard resetting link/ { reset++ }
+    /I\/O error, dev / { io++ }
+    /[{ ]UNC[ }]|Medium Error|media error|Unrecovered read error/ { media++ }
+    /EXT4-fs error|XFS .*([Cc]orrupt|error)|BTRFS (error|critical)|Journal has aborted|F2FS-fs.*error/ { fserr++ }
+    END {
+      n = 0; for (k in hit) n++
+      if (boots == 0) boots = 1
+      printf "%d %d %d %d %d %d %d %s %s %s\n", boots, stall, n, reset, io, media, fserr,
+        (first == "" ? "-" : first), (fs == "" ? "-" : fs), (ls == "" ? "-" : ls)
+    }')
+  local boots stall nb reset io media fserr first fs ls
+  set -- $stats
+  boots=$1; stall=$2; nb=$3; reset=$4; io=$5; media=$6; fserr=$7; first=$8; fs=$9; ls=${10}
+
+  kv "Searched" "$src"
+  [ "$first" != "-" ] && kv "Log covers" "$boots boot(s) since $first"
+  kv "Drive freezes/timeouts" "$stall$([ "$stall" -gt 0 ] && printf ' in %s boot(s), %s to %s' "$nb" "$fs" "$ls")"
+  kv "Link resets" "$reset"
+  kv "I/O errors" "$io"
+  kv "Bad-sector errors" "$media"
+  kv "Filesystem errors" "$fserr"
+
+  if [ "$media" -gt 0 ]; then fail "the drive reported $media unreadable-sector errors. Back up and replace it"; fi
+  if [ "$fserr" -gt 0 ]; then fail "$fserr filesystem errors (journal aborted / corruption). Back up now, then check the filesystem"; fi
+  if [ "$stall" -ge 10 ]; then
+    fail "the drive stopped responding $stall times. SMART can't see this; it points to the drive's controller/firmware, its connector, or power management"
+  elif [ "$stall" -gt 0 ]; then
+    warn "the drive stopped responding $stall time(s). Watch for more; SMART won't show it"
+  fi
+  if [ "$stall" = 0 ] && [ "$media" = 0 ] && [ "$fserr" = 0 ]; then
+    ok "no disk freezes, read errors or filesystem errors in the logs"
+  fi
+  info "Logs only cover this OS installation. A freshly installed system has no history, so a clean result there proves little"
+}
+
 linux_gpu() {
   section "Graphics"
   if have lspci; then
@@ -563,6 +633,20 @@ mac_storage() {
   done
 }
 
+mac_disk_log() {
+  section "Disk error history (system logs, last 7 days)"
+  info "searching the macOS log, this can take a minute..."
+  local out n
+  out=$(log show --last 7d --style syslog --predicate 'process == "kernel" AND (eventMessage CONTAINS[c] "I/O error" OR eventMessage CONTAINS[c] "media error" OR (eventMessage CONTAINS[c] "nvme" AND eventMessage CONTAINS[c] "timeout") OR (eventMessage CONTAINS[c] "apfs" AND eventMessage CONTAINS[c] "corrupt"))' 2>/dev/null \
+    | grep -E '^[0-9]{4}-')
+  n=$(printf '%s' "$out" | grep -c . | tr -d ' ')
+  kv "Disk-related kernel errors" "$n"
+  if [ "$n" = 0 ]; then ok "no disk errors in the last 7 days of logs"; return; fi
+  printf '%s\n' "$out" | head -3 | cut -c1-160 | sed 's/^/    /'
+  if printf '%s' "$out" | grep -qi 'media error\|corrupt'; then fail "the logs show disk media errors or filesystem corruption. Back up and investigate"
+  else warn "$n disk-related kernel errors in the last 7 days"; fi
+}
+
 mac_gpu() {
   section "Graphics"
   system_profiler SPDisplaysDataType 2>/dev/null \
@@ -619,9 +703,9 @@ printf 'Read-only: this script does not modify anything.\n'
 case "$(uname -s)" in
   Linux)
     is_root || info "Not running as root: RAM modules, disk SMART and the serial number will be skipped. For full results: sudo $0"
-    linux_identity; linux_cpu; linux_ram; linux_storage; linux_gpu; linux_battery; linux_security; linux_os ;;
+    linux_identity; linux_cpu; linux_ram; linux_storage; linux_disk_log; linux_gpu; linux_battery; linux_security; linux_os ;;
   Darwin)
-    mac_identity; mac_cpu; mac_ram; mac_storage; mac_gpu; mac_battery; mac_security; mac_os ;;
+    mac_identity; mac_cpu; mac_ram; mac_storage; mac_disk_log; mac_gpu; mac_battery; mac_security; mac_os ;;
   *)
     echo "Unsupported OS: $(uname -s). On Windows use machine-check.ps1." >&2; exit 64 ;;
 esac
@@ -640,6 +724,8 @@ cat <<'EOF'
     3. Inspect physically: screws, seals, labels and the serial sticker should
        match what the firmware reports.
 EOF
+
+[ "$SAVE" = 1 ] && printf '\n  Report saved to %s\n' "$REPORT_FILE"
 
 [ "$N_FAIL" -gt 0 ] && exit 2
 [ "$N_WARN" -gt 0 ] && exit 1

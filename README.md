@@ -37,6 +37,7 @@ powershell -ExecutionPolicy Bypass -File .\machine-check.ps1
 |---|---|---|
 | `--redact` | `-Redact` | replace serial numbers with `[redacted]` before you share a report |
 | `--no-color` | `-NoColor` | plain text output |
+| `--save` | `-Save` | also save the report to `reports/` next to the script |
 
 Save a report: `sudo bash machine-check.sh --no-color > report.txt` or
 `.\machine-check.ps1 -NoColor *> report.txt`.
@@ -51,11 +52,31 @@ Exit code: `0` no issues · `1` warnings · `2` at least one failure.
 | CPU | model, cores/threads | (compare with the listing) |
 | Memory | usable vs installed, each module's size, type, rated/actual speed, maker, part number | mixed part numbers (RAM replaced/added), single-channel, too much hidden by firmware |
 | Storage | model, size, interface, firmware, SMART health, power-on hours, wear, error counters | generic no-name drives ("M.2 512G", firmware "0"), failing SMART, reallocated/pending sectors, high wear, power-on hours on a "new" machine |
+| Disk error log | drive freezes (timeouts, link resets), I/O errors, bad sectors, filesystem corruption from the kernel log (Linux, all saved boots), System event log (Windows, 90 days) or unified log (macOS, 7 days) | anything found. These are the failures **SMART can't see**: a drive can report PASSED while freezing under load |
 | Graphics | GPU names with PCI vendor:device IDs, VRAM | (IDs let you spot relabelled GPUs) |
 | Battery | design vs full capacity, health %, cycle count | worn battery, cycles on a "new" machine |
 | Windows licence | activation status, key channel, firmware-embedded OEM licence | not activated, non-genuine, KMS activation on a home PC (pirate activators) |
 | Enrolment | domain / Microsoft Entra join (Windows), MDM/DEP + Activation Lock (macOS) | machines a company can still lock or reclaim |
 | Security | UEFI vs legacy, Secure Boot, TPM | |
+
+## Run it from a USB stick
+
+Copy the folder to a USB stick and run it from there with `--save` / `-Save`.
+The report is written to `reports/` **on the stick**, not on the machine you are checking.
+
+- **Linux:** `sudo bash /media/$USER/<stick>/machine-check/machine-check.sh --save`
+  (call it through `bash`, because USB sticks are often mounted `noexec`)
+- **macOS:** `bash /Volumes/<stick>/machine-check/machine-check.sh --save`
+- **Windows:** double-click `run-windows.cmd` on the stick. It asks for Administrator
+  rights and saves the report on the stick.
+
+The script creates no files on the machine. On Windows the battery report is written
+to `%TEMP%` and deleted straight away. The operating system still keeps its own
+records, which the script doesn't touch:
+- the USB stick shows up in the device history
+- `sudo` use is logged on Linux
+- Windows may log PowerShell activity if script logging is enabled
+- shell history records commands you type
 
 ## What it can't prove
 

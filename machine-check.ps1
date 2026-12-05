@@ -20,11 +20,16 @@
 
 .PARAMETER NoColor
     Plain output.
+
+.PARAMETER Save
+    Also write the report to reports\ next to this script (e.g. on the USB
+    stick you run it from), so nothing is left on the machine being checked.
 #>
 [CmdletBinding()]
 param(
     [switch]$Redact,
-    [switch]$NoColor
+    [switch]$NoColor,
+    [switch]$Save
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
@@ -260,6 +265,43 @@ function Check-Storage {
     Info 'To catch fake-capacity drives, a full write/verify test (e.g. H2testw) is needed. This script does not write, so it cannot test that'
 }
 
+# Reads the System event log for the drive problems SMART cannot see: the drive
+# freezing (controller resets / retried I/O), bad blocks and NTFS corruption.
+function Check-DiskLog {
+    Section 'Disk error history (System event log, last 90 days)'
+    $since = (Get-Date).AddDays(-90)
+    $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 7, 11, 51, 55, 129, 153, 157; StartTime = $since } |
+        Where-Object { $_.ProviderName -match '^(disk|Ntfs|Microsoft-Windows-Ntfs|stor|iaStor|nvme|amd_?sata|secnvme|RST)' })
+    $oldest = Get-WinEvent -LogName System -MaxEvents 1 -Oldest
+    if ($oldest) { KV 'Log covers since' $oldest.TimeCreated.ToString('yyyy-MM-dd') }
+    $count = { param($ids) @($events | Where-Object { $ids -contains $_.Id }).Count }
+    $resets  = & $count @(129)
+    $retried = & $count @(153)
+    $bad     = & $count @(7)
+    $ctrl    = & $count @(11, 51)
+    $ntfs    = @($events | Where-Object { $_.Id -eq 55 -and $_.ProviderName -match 'Ntfs' }).Count
+    $removed = & $count @(157)
+    KV 'Drive resets (ID 129)' $resets
+    KV 'Retried I/O (ID 153)' $retried
+    KV 'Bad blocks (ID 7)' $bad
+    KV 'Controller/paging (11, 51)' $ctrl
+    KV 'NTFS corruption (ID 55)' $ntfs
+    if ($removed -gt 0) { Info "$removed 'disk surprise removed' events (ID 157). Usually USB drives being unplugged" }
+
+    $stalls = $resets + $retried
+    if ($bad -gt 0)  { Fail "Windows logged $bad bad-block errors. Back up and replace the drive" }
+    if ($ntfs -gt 0) { Fail "$ntfs NTFS corruption events. Back up now, then run a disk check" }
+    if ($stalls -ge 10) { Fail "the drive stopped responding or needed retries $stalls times. SMART can't see this; it points to the drive's controller/firmware, connector or power management" }
+    elseif ($stalls -gt 0) { Warn "the drive stopped responding or needed retries $stalls time(s). Watch for more" }
+    if ($ctrl -gt 0) { Warn "$ctrl controller/paging errors on a disk" }
+    if (($bad + $ntfs + $stalls + $ctrl) -eq 0) { Ok 'no disk freezes, bad blocks or NTFS corruption in the event log' }
+    if ($events.Count -gt 0) {
+        $last = $events | Sort-Object TimeCreated -Descending | Select-Object -First 1
+        Info ("most recent: {0}  {1} event {2}" -f $last.TimeCreated.ToString('yyyy-MM-dd HH:mm'), $last.ProviderName, $last.Id)
+    }
+    Info 'Logs only cover this Windows installation. A freshly installed system has no history, so a clean result there proves little'
+}
+
 function Check-Gpu {
     Section 'Graphics'
     # Real VRAM lives in the driver's registry key (Win32_VideoController.AdapterRAM caps at 4 GB).
@@ -388,6 +430,12 @@ function Check-Security {
 }
 
 # ================================================================== main ===
+if ($Save) {
+    $reportDir = Join-Path $PSScriptRoot 'reports'
+    New-Item -ItemType Directory -Force -Path $reportDir | Out-Null
+    $reportFile = Join-Path $reportDir ("{0}-{1}.txt" -f $env:COMPUTERNAME, (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    Start-Transcript -Path $reportFile | Out-Null
+}
 Write-Host "machine-check $Version  |  Windows  |  $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
 Write-Host 'Read-only: this script does not modify anything.'
 if (-not $IsAdmin) {
@@ -398,6 +446,7 @@ Check-Identity
 Check-Cpu
 Check-Memory
 Check-Storage
+Check-DiskLog
 Check-Gpu
 Check-Battery
 Check-WindowsLicence
@@ -418,6 +467,12 @@ Write-Host @'
     3. Inspect physically: screws, seals, labels and the serial sticker should
        match what the firmware reports.
 '@
+
+if ($Save) {
+    Stop-Transcript | Out-Null
+    Write-Host ''
+    Write-Host "  Report saved to $reportFile"
+}
 
 if ($NFail -gt 0) { exit 2 }
 if ($NWarn -gt 0) { exit 1 }
