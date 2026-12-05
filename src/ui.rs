@@ -165,8 +165,7 @@ fn status_line<'a>(app: &'a App) -> Option<Line<'a>> {
 fn draw_start(f: &mut Frame, app: &App, area: Rect) {
     let t = &app.theme;
     let mut lines: Vec<Line> = Vec::new();
-    let show_scene = area.height >= 36;
-    let show_author = area.height >= 27;
+    let show_author = area.height >= 22;
 
     let title_w = art::TITLE.iter().map(|l| l.len()).max().unwrap_or(0);
     lines.extend(
@@ -183,19 +182,6 @@ fn draw_start(f: &mut Frame, app: &App, area: Rect) {
         t.dim(),
     ));
     lines.push(Line::raw(""));
-
-    if show_scene {
-        let w = art::SCENE.iter().map(|l| l.len()).max().unwrap_or(0);
-        for l in art::SCENE {
-            let l = pad(l, w);
-            let (laptop, glass) = l.split_at(art::SCENE_SPLIT.min(l.len()));
-            lines.push(Line::from(vec![
-                Span::styled(laptop.to_string(), t.dim()),
-                Span::styled(glass.to_string(), t.accent()),
-            ]));
-        }
-        lines.push(Line::raw(""));
-    }
 
     lines.push(Line::styled("crafted by", t.dim()));
     if show_author {
@@ -253,7 +239,7 @@ fn draw_start(f: &mut Frame, app: &App, area: Rect) {
 
     let mut hints = vec![("Enter", "start scan", "scan")];
     if !app.elevated {
-        hints.push(("a", "restart as admin", "admin"));
+        hints.push(("a", "run as admin", "admin"));
     }
     hints.extend([
         ("l", "seller's listing", "listing"),
