@@ -417,8 +417,46 @@ EOF
   fi
 }
 
+# Folder MachineCheck runs from (the app passes it; the script uses its own).
+run_from_dir() {
+  if [ -n "${MC_RUN_FROM:-}" ]; then printf '%s' "$MC_RUN_FROM"
+  else (cd "$(dirname "$0")" 2>/dev/null && pwd); fi
+}
+
+# Disk name (e.g. sdb) holding directory $1 and where it's mounted, as "NAME MOUNTPOINT".
+linux_disk_of_dir() {
+  local src mnt parent
+  src=$(df -P "$1" 2>/dev/null | awk 'NR==2 {print $1}')
+  mnt=$(findmnt -n -o TARGET -T "$1" 2>/dev/null)
+  case "$src" in /dev/*) ;; *) return ;; esac
+  parent=$(lsblk -no PKNAME "$src" 2>/dev/null | head -1 | trim)
+  printf '%s %s' "${parent:-${src#/dev/}}" "$mnt"
+}
+
+# Why disk $1 (transport $2) is removable media rather than part of the
+# machine; prints nothing for the machine's own drives.
+linux_removable_reason() {
+  local name=$1 tran=$2
+  case "$name" in
+    mmcblk*)
+      # eMMC soldered on the board says MMC; a card in a reader says SD.
+      [ "$(cat "/sys/block/$name/device/type" 2>/dev/null)" = SD ] && { echo "SD card"; return; } ;;
+  esac
+  [ "$tran" = usb ] && { echo "USB drive"; return; }
+  [ "$(cat "/sys/block/$name/removable" 2>/dev/null)" = 1 ] && { echo "removable media"; return; }
+  # The stick or card MachineCheck runs from, even if it doesn't say it's
+  # removable. Only trusted for desktop automount folders, so a program run
+  # from a second internal drive doesn't hide that drive.
+  if [ "$name" = "$RUN_DISK" ] && [ "$name" != "$OS_DISK" ]; then
+    case "$RUN_MNT" in /media/*|/run/media/*) echo "the drive MachineCheck runs from"; return ;; esac
+  fi
+}
+
 linux_storage() {
   section "Storage"
+  local run_info; run_info=$(linux_disk_of_dir "$(run_from_dir)")
+  RUN_DISK=${run_info%% *}; RUN_MNT=${run_info#* }
+  OS_DISK=$(linux_disk_of_dir /); OS_DISK=${OS_DISK%% *}
   local disks
   disks=$(lsblk -dn -o NAME,TYPE 2>/dev/null | awk '$2=="disk" && $1 !~ /^(zram|loop|ram)/ {print $1}')
   if [ -z "$disks" ]; then skip "no physical disks found"; return; fi
@@ -432,7 +470,14 @@ linux_storage() {
     group "$dev"
     kv "  Model" "$model"
     kv "  Size" "$size"
+    case "$name" in mmcblk*) [ -z "$tran" ] && tran=mmc ;; esac
     kv "  Interface" "${tran:-?}"
+    local why; why=$(linux_removable_reason "$name" "$tran")
+    if [ -n "$why" ]; then
+      kv "  Removable" "yes, $why"
+      info "$dev: $why, not part of this machine, so its health isn't checked"
+      continue
+    fi
     kv "  Type" "$([ "$rota" = 1 ] && echo 'spinning hard disk (HDD)' || echo 'solid-state (SSD)')"
     if [ "$rota" = 1 ]; then info "$dev is a spinning hard disk. Check it was advertised as HDD, not SSD"; fi
 
@@ -642,14 +687,36 @@ mac_storage() {
   section "Storage"
   local disks; disks=$(diskutil list physical 2>/dev/null | awk '/^\/dev\/disk[0-9]+ /{print $1}')
   [ -z "$disks" ] && { skip "no physical disks listed by diskutil"; return; }
+  # Whole disk (e.g. disk4) of the folder MachineCheck runs from, and of the system.
+  local run_disk os_disk part
+  part=$(df "$(run_from_dir)" 2>/dev/null | awk 'NR==2 {print $1}')
+  run_disk=$(sp_field "$(diskutil info "$part" 2>/dev/null)" "Part of Whole")
+  part=$(df / 2>/dev/null | awk 'NR==2 {print $1}')
+  os_disk=$(sp_field "$(diskutil info "$part" 2>/dev/null)" "Part of Whole")
   local dev
   for dev in $disks; do
     local di; di=$(diskutil info "$dev" 2>/dev/null)
+    local proto loc why=""
+    proto=$(sp_field "$di" "Protocol"); loc=$(sp_field "$di" "Device Location")
     group "$dev"
     kv "  Model" "$(sp_field "$di" "Device / Media Name")"
     kv "  Size" "$(sp_field "$di" "Disk Size" | sed 's/ (.*//')"
-    kv "  Interface" "$(sp_field "$di" "Protocol")"
-    kv "  Location" "$(sp_field "$di" "Device Location")"
+    kv "  Interface" "$proto"
+    kv "  Location" "$loc"
+    case "$proto" in
+      *"Secure Digital"*|SD*) why="SD card" ;;
+      USB*) why="USB drive" ;;
+    esac
+    if [ -z "$why" ]; then
+      if [ "$(sp_field "$di" "Removable Media")" = Removable ]; then why="removable media"
+      elif [ "$loc" = External ]; then why="external drive"
+      elif [ "${dev#/dev/}" = "$run_disk" ] && [ "$run_disk" != "$os_disk" ]; then why="the drive MachineCheck runs from"; fi
+    fi
+    if [ -n "$why" ]; then
+      kv "  Removable" "yes, $why"
+      info "$dev: $why, not part of this machine, so its health isn't checked"
+      continue
+    fi
     kv "  Solid state" "$(sp_field "$di" "Solid State")"
     local smart; smart=$(sp_field "$di" "SMART Status")
     case "$smart" in

@@ -13,13 +13,17 @@ pub struct Disk {
     pub interface: Option<String>,
     pub kind: Option<String>,
     pub hours: Option<u64>,
+    /// USB stick, SD card or the drive MachineCheck runs from: not part of the machine.
+    pub removable: bool,
 }
 
 impl Disk {
     pub fn is_external(&self) -> bool {
-        self.interface
-            .as_deref()
-            .is_some_and(|i| i.eq_ignore_ascii_case("usb"))
+        self.removable
+            || self
+                .interface
+                .as_deref()
+                .is_some_and(|i| i.eq_ignore_ascii_case("usb"))
     }
     pub fn is_nvme(&self) -> bool {
         let i = self.interface.as_deref().unwrap_or("").to_lowercase();
@@ -218,6 +222,7 @@ impl Facts {
                                 d.size_bytes = parse_size(value, &os);
                             }
                             "Interface" => d.interface = Some(value.clone()),
+                            "Removable" => d.removable = value.starts_with("yes"),
                             "Type" | "Solid state" => d.kind = Some(value.clone()),
                             "Power-on hours" => d.hours = first_number(value).map(|h| h as u64),
                             _ => {}
@@ -323,6 +328,12 @@ pub(crate) mod tests {
 {"type":"kv","key":"Interface","value":"sata","indent":1}
 {"type":"kv","key":"Type","value":"solid-state (SSD)","indent":1}
 {"type":"kv","key":"Power-on hours","value":"4112","indent":1}
+{"type":"group","title":"/dev/mmcblk0"}
+{"type":"kv","key":"Model","value":"SD32G","indent":1}
+{"type":"kv","key":"Size","value":"29.7G","indent":1}
+{"type":"kv","key":"Interface","value":"mmc","indent":1}
+{"type":"kv","key":"Removable","value":"yes, SD card","indent":1}
+{"type":"check","level":"info","msg":"/dev/mmcblk0: SD card, not part of this machine, so its health isn't checked"}
 {"type":"section","title":"Graphics"}
   00:02.0 VGA compatible controller [0300]: Intel Corporation WhiskeyLake-U GT2 [UHD Graphics 620] [8086:3ea0] (rev 02)
 {"type":"section","title":"Battery"}
@@ -336,6 +347,11 @@ pub(crate) mod tests {
     fn linux_facts() {
         let f = Facts::from_report(&Report::from_output(LINUX));
         assert_eq!(f.manufacturer.as_deref(), Some("LENOVO"));
+        // The SD card is listed but isn't one of the machine's drives.
+        assert_eq!(f.disks.len(), 2);
+        assert!(f.disks[1].removable && !f.disks[0].removable);
+        let internal: Vec<_> = f.internal_disks().map(|d| d.name.as_str()).collect();
+        assert_eq!(internal, ["/dev/sda"]);
         assert_eq!(f.model.as_deref(), Some("ThinkPad X390 Yoga"));
         assert_eq!(f.model_code.as_deref(), Some("20NQS4MH00"));
         assert_eq!(f.ram_installed_gb, Some(16.0));

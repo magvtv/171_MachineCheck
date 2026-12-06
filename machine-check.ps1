@@ -241,16 +241,38 @@ function Check-Storage {
         }
         return
     }
+    # Disk number of the drive MachineCheck runs from, if Windows calls that
+    # drive removable (USB sticks, SD cards). The app passes its folder in
+    # MC_RUN_FROM, because it runs this script from %TEMP%.
+    $runFrom = if ($env:MC_RUN_FROM) { $env:MC_RUN_FROM } else { $PSScriptRoot }
+    $runDisk = $null
+    try {
+        $letter = (Split-Path -Qualifier $runFrom).TrimEnd(':')
+        $vol = Get-Volume -DriveLetter $letter -ErrorAction Stop
+        if ("$($vol.DriveType)" -eq 'Removable') {
+            $runDisk = "$((Get-Partition -DriveLetter $letter -ErrorAction Stop).DiskNumber)"
+        }
+    } catch { }
     foreach ($d in $disks) {
         $label = "Disk $($d.DeviceId)"
         Group $label
         KV '  Model' $d.FriendlyName
         KV '  Size' (GB $d.Size)
         KV '  Interface' $d.BusType
+        $why = switch ("$($d.BusType)") {
+            'USB' { 'USB drive' }
+            'SD'  { 'SD card' }
+            'MMC' { 'memory card' }
+            default { if ($runDisk -and "$($d.DeviceId)" -eq $runDisk) { 'the drive MachineCheck runs from' } }
+        }
+        if ($why) {
+            KV '  Removable' "yes, $why"
+            Info "${label}: $why, not part of this machine, so its health isn't checked"
+            continue
+        }
         KV '  Type' $d.MediaType
         KV '  Firmware' $d.FirmwareVersion
         KV '  Serial' (Mask $d.SerialNumber)
-        if ("$($d.BusType)" -eq 'USB') { Info "${label}: external USB drive (not part of the machine)" }
         if ("$($d.MediaType)" -eq 'HDD') { Info "${label}: spinning hard disk. Check it was advertised as HDD, not SSD" }
         if (Test-GenericDisk $d.FriendlyName) {
             Warn "${label}: generic/unbranded drive name `"$($d.FriendlyName)`". Usually an aftermarket replacement, not the factory drive"

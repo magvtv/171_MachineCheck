@@ -80,7 +80,7 @@ pub fn render_text(
         (None, None) => "(unknown)".into(),
     };
     let _ = writeln!(out, "  RAM       {ram}");
-    for d in &facts.disks {
+    for d in facts.internal_disks() {
         let _ = writeln!(
             out,
             "  Drive     {} {} {}{}",
@@ -90,6 +90,14 @@ pub fn render_text(
             d.hours
                 .map(|h| format!(", {h} power-on hours"))
                 .unwrap_or_default()
+        );
+    }
+    for d in facts.disks.iter().filter(|d| d.is_external()) {
+        let _ = writeln!(
+            out,
+            "  Removable {} {} (not part of the machine)",
+            d.name,
+            d.size.as_deref().unwrap_or("?"),
         );
     }
     if facts.battery_health.is_some() || facts.battery_cycles.is_some() {
@@ -241,5 +249,18 @@ mod tests {
         assert!(redact_json_line(l).contains("[redacted]"));
         let m = r#"{"type":"kv","key":"Model","value":"X390","indent":0}"#;
         assert_eq!(redact_json_line(m), m);
+    }
+
+    #[test]
+    fn removable_drives_listed_apart() {
+        let report = Report::from_output(crate::facts::tests::LINUX);
+        let facts = Facts::from_report(&report);
+        let text = render_text(&report, &facts, &[], false);
+        assert!(text.contains("  Drive     /dev/sda 476.9G"), "{text}");
+        assert!(
+            text.contains("  Removable /dev/mmcblk0 29.7G (not part of the machine)"),
+            "{text}"
+        );
+        assert!(!text.contains("Drive     /dev/mmcblk0"), "{text}");
     }
 }

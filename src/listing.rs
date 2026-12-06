@@ -412,6 +412,9 @@ mod tests {
         assert!(c.note.contains("advertised NVMe"), "{}", c.note);
         assert_eq!(one(3, "1TB SSD").verdict, Verdict::Mismatch);
         assert_eq!(one(3, "512GB SSD + 1TB HDD").verdict, Verdict::Mismatch);
+        // The SD card in the fixture is ignored: detected shows only the internal drive.
+        assert_eq!(one(3, "512GB SSD").detected, "476.9G SATA SSD");
+        assert_eq!(one(3, "512GB SSD + 32GB").verdict, Verdict::Mismatch);
     }
 
     #[test]

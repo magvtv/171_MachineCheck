@@ -29,7 +29,16 @@ pub struct Scan {
 
 impl Scan {
     pub fn start(opts: Options) -> io::Result<Scan> {
-        let mut child = command(opts)?
+        let mut cmd = command(opts)?;
+        // The scripts can't see where the app lives (they run from memory or
+        // %TEMP%), so tell them, to recognise the stick or card we run from.
+        if let Some(dir) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        {
+            cmd.env("MC_RUN_FROM", dir);
+        }
+        let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
