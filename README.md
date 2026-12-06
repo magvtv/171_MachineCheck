@@ -8,7 +8,33 @@ swapped**, **pirated activation** or **not what the listing claims**.
 No dependencies: Bash on Linux/macOS, the built-in PowerShell 5.1+ on Windows.
 It never writes to disks, firmware or system settings.
 
-## Run it
+Crafted by **Autmug**.
+
+## The MachineCheck app (terminal interface)
+
+`machinecheck` is a single executable that contains the scripts below and shows
+their results in a full-screen terminal interface: Tiffany blue on black, with
+failures in crimson, warnings in dull yellow and information in blue.
+
+- **Start screen:** shows whether you have admin rights; `a` restarts with them.
+- **Live scan:** each area ticks off as it finishes, and findings stream in.
+- **Dashboard:** an at-a-glance card (model, serial, CPU, RAM, drive and its
+  power-on hours, battery health and charge cycles, warranty-lookup site), the
+  issues worst first, and every value of every section, scrollable.
+- **Seller's listing** (`l`): type what the seller advertised (model, CPU, RAM,
+  storage, GPU). Each value is marked MATCH, LIKELY, PARTIAL or MISMATCH, with the
+  reason, e.g. *"advertised NVMe, /dev/sda is SATA SSD"*.
+- **Save** (`s`): writes `reports/<host>-<time>.txt` and `.jsonl` next to the
+  executable, so on a USB stick nothing is left on the machine.
+
+Old Windows consoles get plain colours and status names (`[WARN]`) instead of
+symbols; force that anywhere with `--ascii`. `--plain` prints the text report
+without the interface. Run `machinecheck --help` for all options.
+
+Build it (Rust 1.88+): `cargo build --release`, which produces `target/release/machinecheck`.
+Each OS needs its own build, because the executable contains that OS's script.
+
+## Run the scripts directly
 
 **Linux** (root gives RAM modules, disk SMART data and the serial number):
 ```bash

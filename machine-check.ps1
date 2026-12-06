@@ -21,6 +21,10 @@
 .PARAMETER NoColor
     Plain output.
 
+.PARAMETER Json
+    Machine-readable output: one JSON event per line (used by the MachineCheck
+    terminal app).
+
 .PARAMETER Save
     Also write the report to reports\ next to this script (e.g. on the USB
     stick you run it from), so nothing is left on the machine being checked.
@@ -29,17 +33,30 @@
 param(
     [switch]$Redact,
     [switch]$NoColor,
-    [switch]$Save
+    [switch]$Save,
+    [switch]$Json
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
-$Version = '0.1.0'
+$Version = '0.2.0-dev'
+if ($Json) {
+    if ($Save) { Write-Error '-Json and -Save cannot be combined'; exit 64 }
+    $NoColor = $true
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+}
 
 # ---------------------------------------------------------------- output ---
 $script:NOk = 0; $script:NWarn = 0; $script:NFail = 0
 $script:Issues = New-Object System.Collections.Generic.List[string]
 
+# In -Json mode every helper prints one JSON object per line instead of text.
+# Lines printed any other way pass through as plain text, and the app shows
+# them inside the current section.
+function Emit($obj) { Write-Host ($obj | ConvertTo-Json -Compress) }
+$TagLevels = @{ ' OK ' = 'ok'; 'WARN' = 'warn'; 'FAIL' = 'fail'; 'INFO' = 'info'; 'SKIP' = 'skip' }
+
 function Write-Tag([string]$Tag, [string]$Color, [string]$Msg) {
+    if ($Json) { Emit ([ordered]@{ type = 'check'; level = $TagLevels[$Tag]; msg = $Msg }); return }
     if ($NoColor) { Write-Host "  [$Tag] $Msg"; return }
     Write-Host '  [' -NoNewline
     Write-Host $Tag -ForegroundColor $Color -NoNewline
@@ -52,11 +69,22 @@ function Info($m) { Write-Tag 'INFO' Cyan $m }
 function Skip($m) { Write-Tag 'SKIP' DarkGray $m }
 function KV($k, $v) {
     if ([string]::IsNullOrWhiteSpace("$v")) { $v = '(unknown)' }
+    if ($Json) {
+        $key = "$k"; $trimmed = $key.TrimStart(' ')
+        Emit ([ordered]@{ type = 'kv'; key = $trimmed; value = "$v"; indent = [int](($key.Length - $trimmed.Length) / 2) })
+        return
+    }
     Write-Host ('  {0,-26} {1}' -f ("$k" + ':'), "$v")
 }
 function Section($t) {
+    if ($Json) { Emit ([ordered]@{ type = 'section'; title = "$t" }); return }
     Write-Host ''
     if ($NoColor) { Write-Host "== $t ==" } else { Write-Host "== $t ==" -ForegroundColor Cyan }
+}
+function Group($t) {   # a sub-heading inside a section, e.g. one disk or one battery
+    if ($Json) { Emit ([ordered]@{ type = 'group'; title = "$t" }); return }
+    Write-Host ''
+    if ($NoColor) { Write-Host "  $t" } else { Write-Host "  $t" -ForegroundColor Cyan }
 }
 
 # --------------------------------------------------------------- helpers ---
@@ -215,8 +243,7 @@ function Check-Storage {
     }
     foreach ($d in $disks) {
         $label = "Disk $($d.DeviceId)"
-        Write-Host ''
-        if ($NoColor) { Write-Host "  $label" } else { Write-Host "  $label" -ForegroundColor Cyan }
+        Group $label
         KV '  Model' $d.FriendlyName
         KV '  Size' (GB $d.Size)
         KV '  Interface' $d.BusType
@@ -344,8 +371,7 @@ function Check-Battery {
     $bats = @($x.BatteryReport.Batteries.Battery)
     if ($bats.Count -eq 0 -or -not $bats[0]) { Skip 'battery report unavailable'; return }
     foreach ($b in $bats) {
-        Write-Host ''
-        Write-Host "  $($b.Id)"
+        Group "$($b.Id)"
         KV '  Maker / chemistry' "$($b.Manufacturer) $($b.Chemistry)"
         $design = [double]$b.DesignCapacity; $full = [double]$b.FullChargeCapacity
         KV '  Design capacity' ('{0:N1} Wh' -f ($design / 1000))
@@ -436,8 +462,13 @@ if ($Save) {
     $reportFile = Join-Path $reportDir ("{0}-{1}.txt" -f $env:COMPUTERNAME, (Get-Date -Format 'yyyyMMdd-HHmmss'))
     Start-Transcript -Path $reportFile | Out-Null
 }
-Write-Host "machine-check $Version  |  Windows  |  $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
-Write-Host 'Read-only: this script does not modify anything.'
+if ($Json) {
+    Emit ([ordered]@{ type = 'start'; tool = 'machine-check'; version = $Version; os = 'Windows'; host = $env:COMPUTERNAME;
+        time = (Get-Date -Format 'yyyy-MM-ddTHH:mm:sszzz'); root = [bool]$IsAdmin; redacted = [bool]$Redact })
+} else {
+    Write-Host "machine-check $Version  |  Windows  |  $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
+    Write-Host 'Read-only: this script does not modify anything.'
+}
 if (-not $IsAdmin) {
     Info 'Not running as Administrator: disk wear/hours, Secure Boot and TPM will be skipped. For full results, run PowerShell as Administrator'
 }
@@ -453,10 +484,13 @@ Check-WindowsLicence
 Check-Enrolment
 Check-Security
 
-Section 'Summary'
-Write-Host ("  {0} ok, {1} warning(s), {2} failure(s)" -f $NOk, $NWarn, $NFail)
-$Issues | ForEach-Object { Write-Host $_ }
-Write-Host @'
+if ($Json) {
+    Emit ([ordered]@{ type = 'summary'; ok = $NOk; warn = $NWarn; fail = $NFail })
+} else {
+    Section 'Summary'
+    Write-Host ("  {0} ok, {1} warning(s), {2} failure(s)" -f $NOk, $NWarn, $NFail)
+    $Issues | ForEach-Object { Write-Host $_ }
+    Write-Host @'
 
   This report shows what the hardware and firmware claim about themselves.
   To confirm a machine is genuine and as advertised:
@@ -467,6 +501,7 @@ Write-Host @'
     3. Inspect physically: screws, seals, labels and the serial sticker should
        match what the firmware reports.
 '@
+}
 
 if ($Save) {
     Stop-Transcript | Out-Null

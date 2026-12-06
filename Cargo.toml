@@ -1,0 +1,11 @@
+[package]
+name = "machinecheck"
+version = "0.2.0-dev"
+description = "Read-only hardware check: verify a machine is genuine and as advertised"
+publish = false
+edition = "2024"
+
+[dependencies]
+ratatui = "0.30.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
