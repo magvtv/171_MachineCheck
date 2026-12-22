@@ -118,9 +118,30 @@ function Get-WarrantyUrl($v) {
     return $null
 }
 
-function Show-PowerOnHours($label, [int64]$h) {
-    if ($h -le 50) { Ok "${label}: $h power-on hours (consistent with a new drive)" }
-    else { Info ("${label}: $h power-on hours (~{0} days). A brand-new drive shows under ~50 h, so this one has been used" -f [int]($h / 24)) }
+# Judges whether a drive is new from hours AND power cycles, not hours alone
+# (same rule as machine-check.sh). Windows doesn't expose unsafe shutdowns or
+# data written, so this is the partial version; smartctl gives the full one.
+function Show-DriveHistory($label, [int64]$h, $cycles) {
+    $cycled = $false
+    if ($null -ne $cycles) {
+        $c = [int64]$cycles
+        $cycled = ($c -ge 50) -and ($c -ge (($h + 1) * 3))
+        $why = "$c power cycles in $h hours (about {0} per hour; normal use is under 1)" -f [int64][math]::Floor($c / [math]::Max($h, 1))
+    }
+    if ($h -gt 50) {
+        Info ("${label}: $h power-on hours (~{0} days). A brand-new drive shows under ~50 h, so this one has been used" -f [int]($h / 24))
+        if ($cycled) { Info "${label}: usage pattern: $why" }
+        return
+    }
+    if ($cycled) {
+        Warn "${label}: low hours but NOT a new drive: $why. Typical of a drive pulled from another machine, returned, or used in a test or imaging rig. If it was sold as new, that's grounds for a refund or a sealed replacement"
+        return
+    }
+    if ($null -ne $cycles) { Ok "${label}: usage consistent with a new drive ($h hours, $cycles power cycles)" }
+    else {
+        Ok "${label}: $h power-on hours (consistent with a new drive)"
+        Info "${label}: Windows doesn't report power cycles for this drive, so only the hours could be checked. smartctl -a (smartmontools) shows power cycles, unsafe shutdowns and data written"
+    }
 }
 
 $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
@@ -290,6 +311,7 @@ function Check-Storage {
         $rc = $d | Get-StorageReliabilityCounter
         if (-not $rc) { Skip "${label}: drive does not report reliability counters"; continue }
         if ($null -ne $rc.PowerOnHours) { KV '  Power-on hours' $rc.PowerOnHours }
+        if ($null -ne $rc.StartStopCycleCount) { KV '  Power cycles' $rc.StartStopCycleCount }
         if ($null -ne $rc.Temperature -and $rc.Temperature -gt 0) { KV '  Temperature' "$($rc.Temperature) C" }
         if ($null -ne $rc.Wear) {
             KV '  Life used' "$($rc.Wear)%"
@@ -299,7 +321,7 @@ function Check-Storage {
         }
         if ($rc.ReadErrorsUncorrected -gt 0)  { Fail "${label}: $($rc.ReadErrorsUncorrected) uncorrected read errors" }
         if ($rc.WriteErrorsUncorrected -gt 0) { Fail "${label}: $($rc.WriteErrorsUncorrected) uncorrected write errors" }
-        if ($null -ne $rc.PowerOnHours) { Show-PowerOnHours $label ([int64]$rc.PowerOnHours) }
+        if ($null -ne $rc.PowerOnHours) { Show-DriveHistory $label ([int64]$rc.PowerOnHours) $rc.StartStopCycleCount }
     }
     if (Get-Command smartctl -ErrorAction SilentlyContinue) {
         Info 'smartctl found: for full SMART detail run  smartctl -a /dev/sda  (as Administrator)'

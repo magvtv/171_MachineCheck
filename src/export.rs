@@ -90,6 +90,9 @@ pub fn render_text(
             d.hours
                 .map(|h| format!(", {h} power-on hours"))
                 .unwrap_or_default()
+                + &d.cycles
+                    .map(|c| format!(", {c} power cycles"))
+                    .unwrap_or_default()
         );
     }
     for d in facts.disks.iter().filter(|d| d.is_external()) {

@@ -638,11 +638,25 @@ fn draw_glance(f: &mut Frame, app: &App, area: Rect) {
                 d.size.as_deref().unwrap_or("?"),
                 d.kind_label()
             ));
+            // Green only when the hours look new AND nothing about the drive
+            // was flagged: low hours alone don't make a drive new.
+            let flagged = d.worst.filter(|l| *l >= Level::Warn);
+            let usage = match flagged {
+                Some(l) => t.level_color(l),
+                None if d.hours.is_some_and(|h| h <= 50) => t.ok,
+                None => t.text,
+            };
             match d.hours {
-                Some(h) => v.push(Span::styled(
-                    format!("{}{h} h powered on", dot(t)),
-                    Style::default().fg(if h <= 50 { t.ok } else { t.text }),
-                )),
+                Some(h) => {
+                    let cycles = d
+                        .cycles
+                        .map(|c| format!("{}{c} cycles", dot(t)))
+                        .unwrap_or_default();
+                    v.push(Span::styled(
+                        format!("{}{h} h{cycles}", dot(t)),
+                        Style::default().fg(usage),
+                    ));
+                }
                 None => v.extend(unknown(&format!("{}hours: admin", dot(t)))),
             }
             if disks.len() > 1 {

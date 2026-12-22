@@ -13,6 +13,10 @@ pub struct Disk {
     pub interface: Option<String>,
     pub kind: Option<String>,
     pub hours: Option<u64>,
+    pub cycles: Option<u64>,
+    /// Worst finding the scan made about this drive (e.g. Warn for a "new"
+    /// drive whose history says otherwise).
+    pub worst: Option<Level>,
     /// USB stick, SD card or the drive MachineCheck runs from: not part of the machine.
     pub removable: bool,
 }
@@ -225,7 +229,16 @@ impl Facts {
                             "Removable" => d.removable = value.starts_with("yes"),
                             "Type" | "Solid state" => d.kind = Some(value.clone()),
                             "Power-on hours" => d.hours = first_number(value).map(|h| h as u64),
+                            "Power cycles" => d.cycles = first_number(value).map(|c| c as u64),
                             _ => {}
+                        }
+                    }
+                    // Findings printed under a drive belong to that drive.
+                    Item::Check { level, msg } => {
+                        if let Some(d) = current.as_mut()
+                            && msg.starts_with(&format!("{}:", d.name))
+                        {
+                            d.worst = d.worst.max(Some(*level));
                         }
                     }
                     _ => {}
@@ -376,6 +389,36 @@ pub(crate) mod tests {
                 .unwrap()
                 .starts_with("https://pcsupport.lenovo.com")
         );
+    }
+
+    /// The Lexar NM620 bought as new on 21 Dec 2026: 23 hours, but 246
+    /// power cycles. The scan's warning must stick to that drive.
+    const USED_AS_NEW: &str = r#"{"type":"start","tool":"machine-check","version":"0.2.0-dev","os":"Linux","host":"box","time":"t","root":true,"redacted":false}
+{"type":"section","title":"Storage"}
+{"type":"group","title":"/dev/sda"}
+{"type":"kv","key":"Interface","value":"usb","indent":1}
+{"type":"kv","key":"Removable","value":"yes, USB drive","indent":1}
+{"type":"check","level":"info","msg":"/dev/sda: USB drive, not part of this machine, so its health isn't checked"}
+{"type":"group","title":"/dev/nvme0n1"}
+{"type":"kv","key":"Model","value":"Lexar SSD NM620 1TB","indent":1}
+{"type":"kv","key":"Size","value":"953.9G","indent":1}
+{"type":"kv","key":"Interface","value":"nvme","indent":1}
+{"type":"kv","key":"Power-on hours","value":"23","indent":1}
+{"type":"kv","key":"Power cycles","value":"246","indent":1}
+{"type":"check","level":"ok","msg":"/dev/nvme0n1: SMART overall health PASSED"}
+{"type":"check","level":"warn","msg":"/dev/nvme0n1: low hours but NOT a new drive: 246 power cycles in 23 hours"}
+{"type":"check","level":"info","msg":"To catch fake-capacity drives, a full write/verify test (e.g. f3) is needed"}
+"#;
+
+    #[test]
+    fn drive_findings_stay_with_their_drive() {
+        let f = Facts::from_report(&Report::from_output(USED_AS_NEW));
+        let usb = &f.disks[0];
+        let lexar = &f.disks[1];
+        assert_eq!(usb.worst, Some(Level::Info));
+        assert_eq!((lexar.hours, lexar.cycles), (Some(23), Some(246)));
+        // The PASSED (ok) and the section-wide info don't hide the warning.
+        assert_eq!(lexar.worst, Some(Level::Warn));
     }
 
     #[test]
