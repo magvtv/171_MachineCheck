@@ -207,7 +207,7 @@ check_smart() {
 
   # NVMe health log
   if printf '%s' "$out" | grep -q 'Percentage Used:'; then
-    local used spare spare_th media crit poh unsafe written
+    local used spare spare_th media crit poh unsafe written cycles units gb=""
     used=$(num "$(field "Percentage Used:")")
     spare=$(num "$(field "Available Spare:")")
     spare_th=$(num "$(field "Available Spare Threshold:")")
@@ -215,8 +215,12 @@ check_smart() {
     crit=$(field "Critical Warning:")
     poh=$(num "$(field "Power On Hours:")")
     unsafe=$(num "$(field "Unsafe Shutdowns:")")
+    cycles=$(num "$(field "Power Cycles:")")
     written=$(field "Data Units Written:")
+    # One NVMe data unit is 1000 x 512 bytes.
+    units=$(num "$written"); [ -n "$units" ] && gb=$(( units * 512 / 1000000 ))
     kv "  Power-on hours" "${poh:-?}"
+    [ -n "$cycles" ] && kv "  Power cycles" "$cycles"
     kv "  Data written" "$written"
     kv "  Life used" "${used:-?}%"
     [ -n "$unsafe" ] && kv "  Unsafe shutdowns" "$unsafe"
@@ -230,7 +234,7 @@ check_smart() {
     if [ -n "$spare" ] && [ -n "$spare_th" ] && [ "$spare" -le "$spare_th" ]; then
       fail "$dev: available spare ${spare}% is at/below threshold ${spare_th}%"
     fi
-    [ -n "$poh" ] && poh_note "$dev" "$poh"
+    [ -n "$poh" ] && drive_history "$dev" "$poh" "$cycles" "$unsafe" "$gb"
     return
   fi
 
@@ -240,9 +244,15 @@ check_smart() {
     poh=$(num "$(attr_raw 9)"); cycles=$(num "$(attr_raw 12)")
     realloc=$(num "$(attr_raw 5)"); pending=$(num "$(attr_raw 197)")
     offunc=$(num "$(attr_raw 198)"); uncorr=$(num "$(attr_raw 187)")
-    crc=$(num "$(attr_raw 199)"); temp=$(num "$(attr_raw 194)"); [ -z "$temp" ] && temp=$(num "$(attr_raw 190)")
+    crc=$(num "$(attr_raw 199)")
+    # Unsafe shutdowns: 174 on most SSDs; 192 on others (on hard disks 192
+    # counts head retracts, so only use it when the drive is an SSD).
+    local unsafe; unsafe=$(num "$(attr_raw 174)")
+    if [ -z "$unsafe" ] && ! printf '%s' "$out" | grep -q 'Rotation Rate:.*rpm'; then unsafe=$(num "$(attr_raw 192)"); fi
+    temp=$(num "$(attr_raw 194)"); [ -z "$temp" ] && temp=$(num "$(attr_raw 190)")
     kv "  Power-on hours" "${poh:-?}"
     kv "  Power cycles" "${cycles:-?}"
+    [ -n "$unsafe" ] && kv "  Unsafe shutdowns" "$unsafe"
     [ -n "$temp" ] && kv "  Temperature" "${temp} C"
     # Normalised wear indicators (100 = new) used by Intel/Samsung/Crucial/Kingston etc.
     for life_id in 231 233 177 202; do
@@ -261,15 +271,60 @@ check_smart() {
     [ -n "$offunc" ]  && [ "$offunc" -gt 0 ]  && fail "$dev: $offunc offline-uncorrectable sectors"
     [ -n "$uncorr" ]  && [ "$uncorr" -gt 0 ]  && warn "$dev: $uncorr uncorrectable errors reported to the host"
     [ -n "$crc" ]     && [ "$crc" -gt 0 ]     && info "$dev: $crc interface CRC errors (usually connector/cable, not the drive)"
-    [ -n "$poh" ] && poh_note "$dev" "$poh"
+    # Data written isn't compared on SATA: attribute 241's unit differs by vendor.
+    [ -n "$poh" ] && drive_history "$dev" "$poh" "$cycles" "$unsafe" ""
   fi
 }
 
-poh_note() {
-  local dev="$1" h="$2"
-  local days=$(( h / 24 ))
-  if [ "$h" -le 50 ]; then ok "$dev: $h power-on hours (consistent with a new drive)"
-  else info "$dev: $h power-on hours (~$days days). A brand-new drive shows under ~50 h, so this one has been used"; fi
+# Judges whether a drive is new from its usage counters together, not from
+# its hours alone: a drive can be powered on for only a day yet show hundreds
+# of power cycles and hundreds of GB written, which is what a drive taken out
+# of another machine, returned, or used in a shop's imaging rig looks like.
+# Args: device, hours, power cycles, unsafe shutdowns, GB written ("" = unknown).
+#
+# Reference: a factory-new drive arrives with roughly 0-10 hours, under ~20
+# power cycles and a few GB written (factory tests). Normal use adds well
+# under one power cycle per hour.
+drive_history() {
+  local dev="$1" h="$2" c="$3" u="$4" w="$5"
+  # Strong signal: far more power cycles than the hours allow. Normal use,
+  # even with lots of rebooting during setup, stays under ~1 per hour.
+  local cycled=0
+  if [ -n "$c" ] && [ "$c" -ge 50 ] && [ "$c" -ge $(( (h + 1) * 3 )) ]; then cycled=1; fi
+  # Supporting signals: each has an innocent explanation on its own (sleep
+  # that cuts the drive's power; the buyer's own install and restore).
+  local abrupt=0 wrote=0
+  if [ -n "$u" ] && [ -n "$c" ] && [ "$u" -ge 20 ] && [ $(( u * 100 )) -ge $(( c * 50 )) ]; then abrupt=1; fi
+  if [ -n "$w" ] && [ "$h" -le 50 ] && [ "$w" -ge 50 ]; then wrote=1; fi
+
+  local per=$(( c / (h > 0 ? h : 1) ))
+  local r_cyc="$c power cycles in $h hours (about $per per hour; normal use is under 1)"
+  local r_abr="$u of $c power-offs were unsafe ($(( u * 100 / (c > 0 ? c : 1) ))%), as when a drive is unplugged or its power cut while on"
+  local r_wr="$w GB already written in $h hours (a new drive has a few GB)"
+
+  local seen="$h hours"
+  [ -n "$c" ] && seen="$seen, $c power cycles"
+  [ -n "$w" ] && seen="$seen, $w GB written"
+
+  if [ "$h" -gt 50 ]; then
+    info "$dev: $h power-on hours (~$(( h / 24 )) days). A brand-new drive shows under ~50 h, so this one has been used"
+    [ "$cycled" = 1 ] && info "$dev: usage pattern: $r_cyc$([ "$abrupt" = 1 ] && printf '; %s' "$r_abr")"
+    return
+  fi
+  # Either supporting signal alone is innocent; both together are hard to
+  # explain on a new drive.
+  if [ "$cycled" = 1 ] || { [ "$abrupt" = 1 ] && [ "$wrote" = 1 ]; }; then
+    local why=""
+    [ "$cycled" = 1 ] && why="$r_cyc"
+    [ "$abrupt" = 1 ] && why="${why:+$why; }$r_abr"
+    [ "$wrote" = 1 ] && why="${why:+$why; }$r_wr"
+    warn "$dev: low hours but NOT a new drive: $why. Typical of a drive pulled from another machine, returned, or used in a test or imaging rig. If it was sold as new, that's grounds for a refund or a sealed replacement"
+    return
+  fi
+  ok "$dev: usage consistent with a new drive ($seen)"
+  [ -z "$c" ] && info "$dev: power cycles not reported, so only the hours could be checked"
+  [ "$abrupt" = 1 ] && info "$dev: $r_abr. If this keeps rising, check that the system shuts down and sleeps cleanly"
+  [ "$wrote" = 1 ] && info "$dev: $r_wr. Expected if you've installed or restored data; checked at the shop before any setup, it means earlier use"
 }
 
 # ======================================================================= Linux
